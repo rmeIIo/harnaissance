@@ -46,7 +46,7 @@ max_rounds = 4
 queue = true
 land = "merge"
 plan = true
-push = "auto"
+push = "off"
 goal = "If fewer than 4 cards are in Ready, create up to 4 small cards: real bugs, missing tests, performance, and outdated documentation. First check that no existing card already covers the same thing. No new features, no new dependencies, and no changes to login or permissions. If 4 or more cards are in Ready, create nothing."
 goal_every_minutes = 60
 
