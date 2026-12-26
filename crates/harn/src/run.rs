@@ -226,8 +226,7 @@ fn final_opinions(
                   busque vulnerabilidades e gargalos e dê feedback direto. AÇÃO 2, plano de \
                   teste manual: caminhos felizes passo a passo e casos de quebra (edge cases, \
                   dados inválidos, fluxos inesperados).";
-    let opinions = crate::council::ask(command, root, prompt, &material)?;
-    Ok(crate::council::render(&opinions))
+    council_answer(command, root, prompt, &material, redactor)
 }
 
 /// With `[flow]`, every agent call says it is a worker, so the person's own
@@ -268,6 +267,21 @@ fn phases_done(wt: &git::Worktree) -> Result<usize> {
         .unwrap_or(0))
 }
 
+/// Asks the council. What it says, or why it failed, goes to the card and the
+/// run log, so both are redacted.
+fn council_answer(
+    command: &[String],
+    root: &Path,
+    prompt: &str,
+    material: &str,
+    redactor: &crate::secrets::Redactor,
+) -> Result<String> {
+    match crate::council::ask(command, root, prompt, material) {
+        Ok(opinions) => Ok(redactor.text(&crate::council::render(&opinions))),
+        Err(e) => Err(anyhow::anyhow!(redactor.text(&format!("{e:#}")))),
+    }
+}
+
 /// The council on a stuck attempt: the task, the errors and the diff so far.
 fn advice(
     command: &[String],
@@ -286,8 +300,7 @@ fn advice(
     let prompt = "Um agente está travado: os checks falharam duas vezes. O arquivo anexado tem \
                   a task, os erros e o diff. Diga a causa provável e o que mudar, direto e em \
                   português.";
-    let opinions = crate::council::ask(command, root, prompt, &material)?;
-    Ok(crate::council::render(&opinions))
+    council_answer(command, root, prompt, &material, redactor)
 }
 
 pub fn retry_prompt(feedback: &str) -> String {
@@ -1701,5 +1714,24 @@ mod tests {
             .map(|r| (r.role.as_str(), r.route.as_str()))
             .collect();
         assert_eq!(got, [("reviewer", "b"), ("implementer", "c")]);
+    }
+
+    #[test]
+    fn what_the_council_says_is_redacted() {
+        let repo = crate::git::tests::temp_repo();
+        let base = git::head(repo.path()).unwrap();
+        let wt = git::create_worktree(repo.path(), "card", &base).unwrap();
+        let secret = "hunter2-hunter2-hunter2";
+        let redactor = crate::secrets::Redactor::new(vec![secret.to_string()]);
+        let answers =
+            format!(r#"echo '{{"round1":{{"a":{{"status":"success","response":"{secret}"}}}}}}'"#);
+        for script in [answers, format!("echo {secret} >&2")] {
+            let command = ["sh", "-c", script.as_str()].map(String::from);
+            let said = match advice(&command, repo.path(), &wt, "t", "e", &redactor) {
+                Ok(text) => text,
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(!said.contains(secret), "{said}");
+        }
     }
 }

@@ -11,6 +11,8 @@ use std::path::Path;
 use anyhow::{anyhow, bail, Context, Result};
 
 use crate::checks;
+use crate::config::EnvConfig;
+use crate::container;
 use crate::git::{exclude_harn_dir, git, HARN_DIR};
 
 /// Rebases a card's branch on the remote's `develop`, or on the branch checked
@@ -22,6 +24,7 @@ pub fn push_rebased(
     wt: &Path,
     branch: &str,
     checks_: &[String],
+    env: Option<&EnvConfig>,
 ) -> Result<(String, String)> {
     // A second click must not abort the first one's rebase.
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -50,7 +53,23 @@ pub fn push_rebased(
         .into());
     }
     let pushed = (|| {
-        let results = checks::run_all(wt, checks_, None)?;
+        // The checks run the card's code: in its container when the project has
+        // one, never on the host instead.
+        let card = env
+            .map(|env| {
+                container::available().and_then(|()| {
+                    let (project, name) =
+                        (container::project_key(root), container::name_for(branch));
+                    container::start(env, &project, branch, &name, wt)
+                })
+            })
+            .transpose()
+            .context("could not start the card's container for the checks")?;
+        let results = checks::run_all(wt, checks_, card.as_ref());
+        if let Some(c) = &card {
+            container::stop(c);
+        }
+        let results = results?;
         if !results.iter().all(|r| r.ok) {
             bail!(
                 "rebased on {upstream}, the checks fail:\n{}",
@@ -388,5 +407,28 @@ mod tests {
         }
         assert_eq!(git(r, &["rev-parse", "main"]).unwrap(), before);
         assert_eq!(git(r, &["status", "--porcelain"]).unwrap(), "");
+    }
+
+    #[test]
+    fn checks_never_fall_back_to_the_host_when_the_container_cannot_start() {
+        let repo = temp_repo();
+        let r = repo.path();
+        let origin = tempfile::tempdir().unwrap();
+        git(origin.path(), &["init", "-q", "--bare"]).unwrap();
+        let url = origin.path().to_str().unwrap();
+        git(r, &["remote", "add", "origin", url]).unwrap();
+        git(r, &["push", "-q", "origin", "HEAD"]).unwrap();
+        let base = crate::git::head(r).unwrap();
+        let wt = crate::git::create_worktree(r, "card", &base).unwrap();
+        let cfg: crate::config::Config =
+            toml::from_str("[env]\nimage = \"x\"\nagent_home = \"/nonexistent\"").unwrap();
+        let checks = vec!["touch ran-on-host".to_string()];
+        let e = push_rebased(r, &wt.path, &wt.branch, &checks, cfg.env.as_ref()).unwrap_err();
+        assert!(format!("{e:#}").contains("container"), "{e:#}");
+        assert!(!wt.path.join("ran-on-host").exists());
+        assert_eq!(
+            git(r, &["ls-remote", "origin", "refs/heads/harn/*"]).unwrap(),
+            ""
+        );
     }
 }

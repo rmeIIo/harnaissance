@@ -2484,14 +2484,18 @@ impl App {
             return None;
         }
         self.note_line(&task.id, "asking the council about the plan");
-        let material = run::redactor_for(Some(&self.reg), &p.path, cfg)
-            .text(&format!("# {}\n\n{}", plan.title, plan.body));
+        let redactor = run::redactor_for(Some(&self.reg), &p.path, cfg);
+        let material = redactor.text(&format!("# {}\n\n{}", plan.title, plan.body));
         let prompt = "Você é um Senior Tech Lead. O arquivo anexado é o plano de uma task, \
                       ainda não implementado. Aponte requisitos não cobertos, riscos, casos de \
                       quebra e o que você mudaria. Seja direto e responda em português.";
         Some(match council::ask(command, &p.path, prompt, &material) {
-            Ok(o) => ChatEntry::new("council", "message", council::render(&o)),
-            Err(e) => ChatEntry::new("council", "error", format!("Council unavailable: {e:#}")),
+            Ok(o) => ChatEntry::new("council", "message", redactor.text(&council::render(&o))),
+            Err(e) => ChatEntry::new(
+                "council",
+                "error",
+                redactor.text(&format!("Council unavailable: {e:#}")),
+            ),
         })
     }
 
@@ -5482,7 +5486,7 @@ impl App {
                     git::restore_worktree(&root, &wt, &branch)
                         .map_err(|e| conflict(format!("{e:#}")))?;
                 }
-                let done = land::push_rebased(&root, &wt, &branch, &cfg.checks)
+                let done = land::push_rebased(&root, &wt, &branch, &cfg.checks, cfg.env.as_ref())
                     .map_err(|e| conflict(format!("{e:#}")))?;
                 Some(done)
             }

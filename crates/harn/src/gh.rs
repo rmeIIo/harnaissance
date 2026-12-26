@@ -22,6 +22,19 @@ fn run(dir: &Path, cmd: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// `url` without the `user:token@` an HTTPS remote may carry: it would reach
+/// the process list and `gh`'s error message.
+fn without_userinfo(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let host_end = rest.find('/').unwrap_or(rest.len());
+    match rest[..host_end].rfind('@') {
+        Some(at) => format!("{scheme}://{}", &rest[at + 1..]),
+        None => url.to_string(),
+    }
+}
+
 /// Opens a pull request for `branch` and returns its URL.
 pub fn create_pr(
     dir: &Path,
@@ -41,11 +54,12 @@ fn create_pr_with(
     title: &str,
     body: &str,
 ) -> Result<String> {
+    let repo = target.map(|(repo, _)| without_userinfo(repo));
     let mut args = vec![
         "pr", "create", "--title", title, "--body", body, "--head", branch,
     ];
     // The repository too: in a fork `gh` would pick the parent.
-    if let Some((repo, base)) = target {
+    if let (Some(repo), Some((_, base))) = (&repo, target) {
         args.extend(["--repo", repo, "--base", base]);
     }
     let out = run(dir, cmd, &args)?;
@@ -308,5 +322,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(state, "MERGED");
+    }
+
+    #[test]
+    fn credentials_in_the_origin_url_are_not_passed_on() {
+        assert_eq!(
+            without_userinfo("https://me:token@github.com/o/r.git"),
+            "https://github.com/o/r.git"
+        );
+        assert_eq!(
+            without_userinfo("git@github.com:o/r.git"),
+            "git@github.com:o/r.git"
+        );
+        assert_eq!(without_userinfo("/tmp/a@b/r"), "/tmp/a@b/r");
     }
 }
