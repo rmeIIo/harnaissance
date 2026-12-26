@@ -11,8 +11,7 @@ use std::path::Path;
 use anyhow::{anyhow, bail, Context, Result};
 
 use crate::checks;
-use crate::config::{DevContainer, EnvConfig};
-use crate::container;
+use crate::config::EnvConfig;
 use crate::git::{exclude_harn_dir, git, HARN_DIR};
 
 /// Refuses a worktree whose `.git` no longer points into `root`'s own git
@@ -25,39 +24,18 @@ fn check_git_link(root: &Path, wt: &Path) -> Result<()> {
         .ok()
         .and_then(|t| t.trim().strip_prefix("gitdir: ").map(|p| wt.join(p)))
         .and_then(|p| p.canonicalize().ok());
-    if linked.is_some_and(|p| p.starts_with(&ours)) {
+    // This worktree's own entry, not another card's: its `gitdir` points back.
+    let back = |dir: &std::path::PathBuf| {
+        let back = std::fs::read_to_string(dir.join("gitdir")).ok()?;
+        Some(Path::new(back.trim()).canonicalize().ok()? == wt.join(".git").canonicalize().ok()?)
+    };
+    if linked.is_some_and(|p| p.starts_with(&ours) && back(&p) == Some(true)) {
         return Ok(());
     }
     bail!(
         "{}/.git no longer points at this repository; nothing was run or pushed from it",
         wt.display()
     )
-}
-
-/// Refuses to start a container from files the branch itself changed: a
-/// compose or devcontainer file can mount anything of the host.
-fn check_container_setup(root: &Path, env: &EnvConfig, upstream: &str, head: &str) -> Result<()> {
-    let devcontainer = match &env.devcontainer {
-        Some(DevContainer::Path(p)) => Some(p.as_str()),
-        _ => None,
-    };
-    if env.services.is_none() && env.devcontainer.is_none() {
-        return Ok(());
-    }
-    let range = format!("{upstream}...{head}");
-    let changed = git(root, &["diff", "--name-only", &range])?;
-    let setup = |f: &&str| {
-        let name = f.rsplit('/').next().unwrap_or(f);
-        env.services.as_deref() == Some(*f)
-            || devcontainer == Some(*f)
-            || f.contains(".devcontainer")
-            || name.contains("compose")
-            || name.contains("Dockerfile")
-    };
-    if let Some(f) = changed.lines().find(setup) {
-        bail!("the branch changes {f}, which sets up the container: review it and push by hand");
-    }
-    Ok(())
 }
 
 /// Rebases a card's branch on the remote's `develop`, or on the branch checked
@@ -72,6 +50,12 @@ pub fn push_rebased(
     env: Option<&EnvConfig>,
 ) -> Result<(String, String)> {
     // A second click must not abort the first one's rebase.
+    // The card's container can write its worktree, git configuration included,
+    // and the branch names what the container mounts. No check of ours makes
+    // that safe to drive from the host.
+    if env.is_some() {
+        bail!("with [env], harn opens no pull request: review {branch} and push it by hand");
+    }
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let develop = ["ls-remote", "--exit-code", "--heads", "origin", "develop"];
@@ -99,28 +83,10 @@ pub fn push_rebased(
         .into());
     }
     // What gets pushed is fixed here, before the card's code runs.
-    let rebased = git(wt, &["rev-parse", "HEAD"])?;
+    let branch_ref = format!("refs/heads/{branch}");
+    let rebased = git(root, &["rev-parse", &branch_ref])?;
     let pushed = (|| {
-        if let Some(env) = env {
-            check_container_setup(root, env, &upstream, &rebased)?;
-        }
-        // The checks run the card's code: in its container when the project has
-        // one, never on the host instead.
-        let card = env
-            .map(|env| {
-                container::available().and_then(|()| {
-                    let (project, name) =
-                        (container::project_key(root), container::name_for(branch));
-                    container::start(env, &project, branch, &name, wt)
-                })
-            })
-            .transpose()
-            .context("could not start the card's container for the checks")?;
-        let results = checks::run_all(wt, checks_, card.as_ref());
-        if let Some(c) = &card {
-            container::stop(c);
-        }
-        let results = results?;
+        let results = checks::run_all(wt, checks_, None)?;
         if !results.iter().all(|r| r.ok) {
             bail!(
                 "rebased on {upstream}, the checks fail:\n{}",
@@ -466,29 +432,6 @@ mod tests {
         assert_eq!(git(r, &["status", "--porcelain"]).unwrap(), "");
     }
 
-    #[test]
-    fn checks_never_fall_back_to_the_host_when_the_container_cannot_start() {
-        let repo = temp_repo();
-        let r = repo.path();
-        let origin = tempfile::tempdir().unwrap();
-        git(origin.path(), &["init", "-q", "--bare"]).unwrap();
-        let url = origin.path().to_str().unwrap();
-        git(r, &["remote", "add", "origin", url]).unwrap();
-        git(r, &["push", "-q", "origin", "HEAD"]).unwrap();
-        let base = crate::git::head(r).unwrap();
-        let wt = crate::git::create_worktree(r, "card", &base).unwrap();
-        let cfg: crate::config::Config =
-            toml::from_str("[env]\nimage = \"x\"\nagent_home = \"/nonexistent\"").unwrap();
-        let checks = vec!["touch ran-on-host".to_string()];
-        let e = push_rebased(r, &wt.path, &wt.branch, &checks, cfg.env.as_ref()).unwrap_err();
-        assert!(format!("{e:#}").contains("container"), "{e:#}");
-        assert!(!wt.path.join("ran-on-host").exists());
-        assert_eq!(
-            git(r, &["ls-remote", "origin", "refs/heads/harn/*"]).unwrap(),
-            ""
-        );
-    }
-
     /// A repo with a bare `origin` and a card worktree with one commit.
     fn card_with_origin() -> (tempfile::TempDir, tempfile::TempDir, crate::git::Worktree) {
         let repo = temp_repo();
@@ -519,14 +462,25 @@ mod tests {
     }
 
     #[test]
-    fn a_branch_that_changes_the_container_setup_is_not_run_in_it() {
+    fn a_project_with_a_container_gets_no_pull_request_from_harn() {
         let (repo, _origin, wt) = card_with_origin();
-        std::fs::write(wt.path.join("stack.yml"), "services: {}\n").unwrap();
-        crate::git::commit_all(&wt.path, "services").unwrap();
-        let cfg: crate::config::Config =
-            toml::from_str("[env]\nimage = \"x\"\nservices = \"stack.yml\"").unwrap();
-        let e = push_rebased(repo.path(), &wt.path, &wt.branch, &[], cfg.env.as_ref()).unwrap_err();
-        assert!(format!("{e:#}").contains("changes stack.yml"), "{e:#}");
+        let cfg: crate::config::Config = toml::from_str("[env]\nimage = \"x\"").unwrap();
+        let checks = vec!["touch ran-on-host".to_string()];
+        let e =
+            push_rebased(repo.path(), &wt.path, &wt.branch, &checks, cfg.env.as_ref()).unwrap_err();
+        assert!(format!("{e:#}").contains("[env]"), "{e:#}");
+        assert!(!wt.path.join("ran-on-host").exists());
+        assert_eq!(pushed(repo.path()), "");
+    }
+
+    #[test]
+    fn a_worktree_pointing_at_another_cards_git_dir_is_refused() {
+        let (repo, _origin, wt) = card_with_origin();
+        let base = crate::git::head(repo.path()).unwrap();
+        let other = crate::git::create_worktree(repo.path(), "other", &base).unwrap();
+        std::fs::copy(other.path.join(".git"), wt.path.join(".git")).unwrap();
+        let e = push_rebased(repo.path(), &wt.path, &wt.branch, &[], None).unwrap_err();
+        assert!(format!("{e:#}").contains(".git"), "{e:#}");
         assert_eq!(pushed(repo.path()), "");
     }
 }
