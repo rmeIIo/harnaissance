@@ -2494,7 +2494,10 @@ impl App {
             Err(e) => ChatEntry::new(
                 "council",
                 "error",
-                redactor.text(&format!("Council unavailable: {e:#}")),
+                format!(
+                    "Council unavailable: {}",
+                    council::tail(&redactor.text(&format!("{e:#}")))
+                ),
             ),
         })
     }

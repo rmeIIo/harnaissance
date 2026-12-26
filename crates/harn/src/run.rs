@@ -278,7 +278,9 @@ fn council_answer(
 ) -> Result<String> {
     match crate::council::ask(command, root, prompt, material) {
         Ok(opinions) => Ok(redactor.text(&crate::council::render(&opinions))),
-        Err(e) => Err(anyhow::anyhow!(redactor.text(&format!("{e:#}")))),
+        Err(e) => Err(anyhow::anyhow!(crate::council::tail(
+            &redactor.text(&format!("{e:#}"))
+        ))),
     }
 }
 
@@ -1725,13 +1727,16 @@ mod tests {
         let redactor = crate::secrets::Redactor::new(vec![secret.to_string()]);
         let answers =
             format!(r#"echo '{{"round1":{{"a":{{"status":"success","response":"{secret}"}}}}}}'"#);
-        for script in [answers, format!("echo {secret} >&2")] {
+        // A secret cut in half by the length cap would slip past the redactor.
+        let cut = format!("echo {secret} >&2; printf 'x%.0s' $(seq 490) >&2");
+        for script in [answers, cut] {
             let command = ["sh", "-c", script.as_str()].map(String::from);
             let said = match advice(&command, repo.path(), &wt, "t", "e", &redactor) {
                 Ok(text) => text,
                 Err(e) => format!("{e:#}"),
             };
-            assert!(!said.contains(secret), "{said}");
+            assert!(!said.contains("hunter2"), "{said}");
+            assert!(said.len() < 700, "{}", said.len());
         }
     }
 }

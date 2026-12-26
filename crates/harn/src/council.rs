@@ -47,11 +47,16 @@ pub fn ask(command: &[String], root: &Path, prompt: &str, material: &str) -> Res
     let opinions = parse(&String::from_utf8_lossy(&out.stdout));
     if opinions.is_empty() {
         let err = String::from_utf8_lossy(&out.stderr);
-        let tail: Vec<char> = err.trim().chars().rev().take(500).collect();
-        let tail: String = tail.into_iter().rev().collect();
-        bail!("no seat answered. {tail}");
+        bail!("no seat answered. {}", err.trim());
     }
     Ok(opinions)
+}
+
+/// The end of `text`, for an error on a card. Redact first: a secret cut in
+/// half no longer matches.
+pub fn tail(text: &str) -> String {
+    let end: Vec<char> = text.chars().rev().take(500).collect();
+    end.into_iter().rev().collect()
 }
 
 /// The successful seats of the script's JSON (`round1.<seat>`).
