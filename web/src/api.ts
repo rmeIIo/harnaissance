@@ -208,6 +208,7 @@ export type AgentsInfo = {
   review: { enabled: boolean; agent: string; maxRounds: number };
   autopilot: { queue: boolean; plan?: boolean; land: "review" | "merge" | "pr" };
   maxCostUsd: number;
+  flow?: boolean;
 };
 
 export type Project = {

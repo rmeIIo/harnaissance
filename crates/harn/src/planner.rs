@@ -73,6 +73,12 @@ pub struct Outcome {
 /// What the planner came back with.
 pub enum PlanResult {
     Plan(Outcome),
+    /// With `[flow]`, a plain answer: the card is left as it is.
+    Talk {
+        text: String,
+        agent: AgentResult,
+        log: PathBuf,
+    },
     /// The brief does not answer a decision: questions for the person.
     Ask {
         questions: Vec<Question>,
@@ -96,6 +102,16 @@ pub fn read_reply(text: &str) -> Option<Reply> {
     }
     let qs = parse_ask(text);
     (!qs.is_empty()).then_some(Reply::Ask(qs))
+}
+
+/// Whether a reply is conversation: text with no `PLAN:` or `ASK:` line. A
+/// marker that could not be read stays an error.
+fn is_talk(text: &str) -> bool {
+    !text.trim().is_empty()
+        && !text.lines().any(|l| {
+            let l = l.trim_start();
+            l.starts_with(PLAN_MARKER) || l.starts_with(ASK_MARKER)
+        })
 }
 
 /// Resolves each subtask's `depends_on` indices to the real ids already
@@ -174,6 +190,22 @@ pub fn system_prompt(
 ) -> String {
     let role = cfg.role.as_ref().map(|r| r.prompt.as_str()).unwrap_or("");
     let checks: String = cfg.checks.iter().map(|c| format!("- `{c}`\n")).collect();
+    let flow = cfg.flow.is_some();
+    let worker = if flow { crate::run::FLOW_WORKER } else { "" };
+    let spec = if flow {
+        crate::board::PLAN_FORMAT
+    } else {
+        crate::board::SPEC_FORMAT
+    };
+    let split = if flow {
+        "- One card, one plan: never split into subtasks; put the steps in phases.\n\
+         - This card is a conversation. When the person asks a question or wants to \
+         discuss, answer in plain text with no PLAN: line and the card stays as it is. \
+         When they ask to change the plan, answer with the whole new plan.\n"
+    } else {
+        "- Split into subtasks only when one agent run cannot reasonably do it all; each \
+         subtask must pass the checks on its own. The main task is the first step.\n"
+    };
     let agents: String = if profiles.is_empty() {
         "none; leave \"agent\" null".into()
     } else {
@@ -221,7 +253,7 @@ pub fn system_prompt(
     };
     format!(
         "You are running under harn (Harnaissance), an orchestrator for coding agents.\n\
-         {role}\n\n\
+         {role}{worker}\n\n\
          The coding agent works in a fresh branch, sees the repository map and the files \
          the task names, and is done when these checks pass:\n{checks}\n\
          The context may include the project brief: what the person already decided. Read it \
@@ -233,8 +265,7 @@ pub fn system_prompt(
          Write the task for it:\n\
          - title: one imperative line, under 70 characters.\n\
          - body: the spec, written as described below.\n\
-         - Split into subtasks only when one agent run cannot reasonably do it all; each \
-         subtask must pass the checks on its own. The main task is the first step.\n\
+         {split}\
          - When a subtask needs code another subtask writes first, set its \"depends_on\" \
          to the 0-based indices of those earlier subtasks in the \"subtasks\" array (the \
          main task is not in that array and cannot be a dependency, and a subtask never \
@@ -259,7 +290,6 @@ pub fn system_prompt(
          \"depends_on\": [], \"touches\": [], \"project\": null}}]}}.\n\n\
          {spec}\n\n\
          Repository context:\n{ctx}",
-        spec = crate::board::SPEC_FORMAT,
         setup = setup,
         assumed = assumed,
     )
@@ -267,6 +297,8 @@ pub fn system_prompt(
 
 /// Plans `request` (a card's title and body) for the repo at `root`.
 /// `cfg` should already be the planner's (see [`Config::for_agent`]).
+/// `resume` continues an earlier planning session.
+#[allow(clippy::too_many_arguments)]
 pub fn plan(
     root: &Path,
     request: &str,
@@ -274,6 +306,7 @@ pub fn plan(
     profiles: &[(String, String)],
     other_cards: &[OtherCard],
     siblings: &[(String, String)],
+    resume: Option<&str>,
     on_feed: &mut dyn FnMut(&str),
 ) -> Result<PlanResult> {
     let slug = format!(
@@ -304,7 +337,7 @@ pub fn plan(
     let req = agent::Request {
         prompt: &prompt,
         system: &system,
-        resume: None,
+        resume,
         approver: None,
     };
     let res = agent::run(root, &cfg.agent, &req, &mut |line| {
@@ -323,6 +356,7 @@ pub fn plan(
     let (status, plan) = match &reply {
         Some(Reply::Plan(p)) => ("passed", Some(p)),
         Some(Reply::Ask(_)) => ("waiting", None),
+        None if cfg.flow.is_some() && !res.is_error && is_talk(&res.result) => ("passed", None),
         None => ("failed", None),
     };
     let questions = match &reply {
@@ -331,7 +365,7 @@ pub fn plan(
     };
     log.event(
         "run_end",
-        &json!({ "status": status, "attempts": 1, "commits": [], "plan": plan, "questions": questions, "error": if reply.is_none() { Some(&res.result) } else { None } }),
+        &json!({ "status": status, "attempts": 1, "commits": [], "plan": plan, "questions": questions, "error": if status == "failed" { Some(&res.result) } else { None } }),
     )?;
     if reply.is_none() {
         if let Some(reset) = agent::limit_hit(&res, crate::runlog::now_ms() as u64) {
@@ -354,6 +388,11 @@ pub fn plan(
             log: log.path,
         }),
         None if res.is_error => bail!("planner error: {}", res.result),
+        None if cfg.flow.is_some() && is_talk(&res.result) => Ok(PlanResult::Talk {
+            text: res.result.trim().into(),
+            agent: res,
+            log: log.path,
+        }),
         None => bail!("the planner did not end with a readable {PLAN_MARKER} line"),
     }
 }

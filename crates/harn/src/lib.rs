@@ -17,6 +17,7 @@ pub mod compress;
 pub mod config;
 pub mod container;
 pub mod context;
+pub mod council;
 pub mod deploy;
 pub mod egress;
 pub mod errlog;

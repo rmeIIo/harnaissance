@@ -23,18 +23,32 @@ fn run(dir: &Path, cmd: &str, args: &[&str]) -> Result<String> {
 }
 
 /// Opens a pull request for `branch` and returns its URL.
-pub fn create_pr(dir: &Path, branch: &str, title: &str, body: &str) -> Result<String> {
-    create_pr_with(dir, "gh", branch, title, body)
+pub fn create_pr(
+    dir: &Path,
+    branch: &str,
+    target: Option<(&str, &str)>,
+    title: &str,
+    body: &str,
+) -> Result<String> {
+    create_pr_with(dir, "gh", branch, target, title, body)
 }
 
-fn create_pr_with(dir: &Path, cmd: &str, branch: &str, title: &str, body: &str) -> Result<String> {
-    let out = run(
-        dir,
-        cmd,
-        &[
-            "pr", "create", "--title", title, "--body", body, "--head", branch,
-        ],
-    )?;
+fn create_pr_with(
+    dir: &Path,
+    cmd: &str,
+    branch: &str,
+    target: Option<(&str, &str)>,
+    title: &str,
+    body: &str,
+) -> Result<String> {
+    let mut args = vec![
+        "pr", "create", "--title", title, "--body", body, "--head", branch,
+    ];
+    // The repository too: in a fork `gh` would pick the parent.
+    if let Some((repo, base)) = target {
+        args.extend(["--repo", repo, "--base", base]);
+    }
+    let out = run(dir, cmd, &args)?;
     out.lines()
         .rev()
         .find(|l| l.starts_with("http"))
@@ -189,6 +203,7 @@ mod tests {
             d.path(),
             &script.to_string_lossy(),
             "harn/x",
+            None,
             "Add thing",
             "does a thing",
         )

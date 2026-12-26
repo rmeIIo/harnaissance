@@ -61,6 +61,7 @@ export type ChatEntry = {
     run?: string | null;
     verdict?: string;
     comments?: string[];
+    report?: boolean;
     round?: number;
     subtasks?: { id: string; title: string }[];
     cards?: { id: string; title: string }[];
@@ -221,11 +222,16 @@ function Body({
               Retry
             </Button>
           )}
-          {t.column === "review" && (
-            <Button variant="primary" disabled={busy} onClick={() => act("POST", "/merge", undefined, true)}>
-              Merge
-            </Button>
-          )}
+          {t.column === "review" &&
+            (agents?.flow ? (
+              <Button variant="primary" disabled={busy} onClick={() => act("POST", "/pr")}>
+                {t.prUrl ? "Teste OK → atualizar PR" : "Teste OK → abrir PR"}
+              </Button>
+            ) : (
+              <Button variant="primary" disabled={busy} onClick={() => act("POST", "/merge", undefined, true)}>
+                Merge
+              </Button>
+            ))}
           {(t.column === "review" || t.column === "failed") && (
             <Button disabled={busy} onClick={() => act("POST", "/discard")}>
               Discard to backlog
@@ -533,9 +539,9 @@ export function Entry({
       )}
       <Bubble who={w} streaming={streaming || text.length < e.text.length}>
         {e.kind === "review" && e.meta?.verdict && <Verdict verdict={e.meta.verdict} round={e.meta.round} />}
-        {e.kind === "review" && e.meta?.comments?.length ? (
+        {e.kind === "review" && !e.meta?.report && e.meta?.comments?.length ? (
           <Comments items={e.meta.comments} />
-        ) : approved ? null : (
+        ) : approved && !e.meta?.report ? null : (
           text && <Markdown text={text} />
         )}
         {e.meta?.subtasks && e.meta.subtasks.length > 0 && (

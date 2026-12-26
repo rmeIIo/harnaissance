@@ -81,13 +81,18 @@ static WORKTREE_LOCK: Mutex<()> = Mutex::new(());
 /// Creates branch `harn/<slug>` (or `harn/<slug>-2`, `-3`… if taken) from `base`
 /// (a resolved commit hash), checked out in `<root>/.harn/worktrees/<name>`.
 pub fn create_worktree(root: &Path, slug: &str, base: &str) -> Result<Worktree> {
+    create_worktree_as(root, "harn/", slug, base)
+}
+
+/// [`create_worktree`] with a branch prefix of its own.
+pub fn create_worktree_as(root: &Path, prefix: &str, slug: &str, base: &str) -> Result<Worktree> {
     let _guard = WORKTREE_LOCK.lock().unwrap();
     exclude_harn_dir(root)?;
     let base = base.to_string();
     let mut name = slug.to_string();
     let mut n = 1;
     loop {
-        let branch = format!("harn/{name}");
+        let branch = format!("{prefix}{name}");
         let path = root.join(HARN_DIR).join("worktrees").join(&name);
         if !branch_exists(root, &branch) && !path.exists() {
             let path_str = path.to_str().context("worktree path is not UTF-8")?;

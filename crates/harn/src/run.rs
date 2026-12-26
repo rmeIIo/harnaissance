@@ -140,6 +140,10 @@ fn over_budget(cfg: &Config, spent: f64) -> bool {
 }
 
 pub fn system_prompt(branch: &str, cfg: &Config, ctx: &str) -> String {
+    let worker = match cfg.flow {
+        Some(_) => format!("{FLOW_WORKER}{FLOW_COMMIT}"),
+        None => String::new(),
+    };
     let checks: String = cfg.checks.iter().map(|c| format!("- `{c}`\n")).collect();
     let role = match &cfg.role {
         Some(r) if !r.prompt.trim().is_empty() => {
@@ -150,6 +154,7 @@ pub fn system_prompt(branch: &str, cfg: &Config, ctx: &str) -> String {
     format!(
         "You are running under harn (Harnaissance), an orchestrator for coding agents.\n\
          {role}\
+         {worker}\
          You work in a git worktree on branch `{branch}`, and the current directory is \
          already that worktree: run commands from it, without `cd`, and stay inside it.\n\
          Run one command per shell call instead of chaining them with `&&`, `;` or `|`.\n\
@@ -178,11 +183,131 @@ pub fn system_prompt(branch: &str, cfg: &Config, ctx: &str) -> String {
     )
 }
 
+/// Send-backs with `[flow]` and no `[review]` of its own.
+const FLOW_ROUNDS: u32 = 2;
+
+/// What the reviewer writes with `[flow]`, before its verdict line.
+const FLOW_REVIEW: &str = "\n\n\
+Before the verdict line, write a report in Portuguese, in markdown, with:\n\
+## Pré-review\n\
+Debug output, TODO/FIXME, commented-out code, skipped or focused tests and secrets in the \
+added lines, each with file:line. Then a table `critério | status (ok/parcial/não atendido) \
+| evidência arquivo:linha` for every acceptance criterion; one without evidence is not met.\n\
+## Análise de código\n\
+Findings by severity with file:line: requirements, patterns, error handling, security, \
+performance.\n\
+## Plano de teste manual\n\
+### 🟢 Caminhos felizes\n\
+Steps a person runs for the main use.\n\
+### 🔴 Casos de quebra\n\
+Edge cases, invalid input and unexpected flows.\n\n\
+Ask for changes only for serious findings: a requirement not met, a security flaw, a bug that \
+breaks the main flow, leftover debug output or a secret. The rest stays in the report.";
+
+/// The reviewer's answer without its verdict line.
+fn report_of(answer: &str) -> String {
+    let end = answer.rfind(VERDICT_MARKER).unwrap_or(answer.len());
+    answer[..end].trim().to_string()
+}
+
+/// The council on the finished change, with the task.
+fn final_opinions(
+    command: &[String],
+    root: &Path,
+    wt: &git::Worktree,
+    task: &str,
+    redactor: &crate::secrets::Redactor,
+) -> Result<String> {
+    let diff = git::git(&wt.path, &["diff", &format!("{}...HEAD", wt.base)])?;
+    let material = redactor.text(&format!("## Task\n{task}\n\n## Diff\n{diff}"));
+    let prompt = "Você é um Senior Tech Lead realizando um Code Review. O arquivo anexado tem \
+                  a descrição da task e o diff. AÇÃO 1, análise de código: verifique se todos \
+                  os requisitos foram atendidos, valide padrões, nomes e tratamento de erros, \
+                  busque vulnerabilidades e gargalos e dê feedback direto. AÇÃO 2, plano de \
+                  teste manual: caminhos felizes passo a passo e casos de quebra (edge cases, \
+                  dados inválidos, fluxos inesperados).";
+    let opinions = crate::council::ask(command, root, prompt, &material)?;
+    Ok(crate::council::render(&opinions))
+}
+
+/// With `[flow]`, every agent call says it is a worker, so the person's own
+/// session rituals (logs, note capture) do not run or show up on the card.
+pub const FLOW_WORKER: &str = "\n\nYou are a dispatched worker of an orchestrator, not the \
+person's own session: do not run session-start protocols, observation logs or note capture \
+from your instruction files, and do not mention them. Report only on the task.";
+
+const FLOW_COMMIT: &str = "\n\nEnd your answer with a line `COMMIT: <type>: <description in \
+Portuguese>` (feat, fix, refactor, test, docs or chore); harn commits with it.";
+
+const PHASE_TRAILER: &str = "Harn-Phase: ";
+
+/// The `## Phase N` headings of a plan, in order.
+fn phase_titles(plan: &str) -> Vec<String> {
+    plan.lines()
+        .map(str::trim_end)
+        .filter(|l| l.starts_with("## Phase ") || l.starts_with("## Fase "))
+        .map(String::from)
+        .collect()
+}
+
+fn phase_prompt(task: &str, title: &str) -> String {
+    format!(
+        "{task}\n\n---\nImplement only this phase now: {title}\nEarlier phases are already \
+         committed on this branch and later ones come after it. Stop when this phase is done."
+    )
+}
+
+/// How many phases the branch's commits have finished.
+fn phases_done(wt: &git::Worktree) -> Result<usize> {
+    let range = format!("{}..HEAD", wt.base);
+    let log = git::git(&wt.path, &["log", &range, "--format=%B"])?;
+    Ok(log
+        .lines()
+        .filter_map(|l| l.strip_prefix(PHASE_TRAILER)?.trim().parse().ok())
+        .max()
+        .unwrap_or(0))
+}
+
+/// The council on a stuck attempt: the task, the errors and the diff so far.
+fn advice(
+    command: &[String],
+    root: &Path,
+    wt: &git::Worktree,
+    task: &str,
+    errors: &str,
+    redactor: &crate::secrets::Redactor,
+) -> Result<String> {
+    // New files show up in the diff too.
+    git::git(&wt.path, &["add", "-A", "--intent-to-add"])?;
+    let diff = git::git(&wt.path, &["diff", "HEAD"])?;
+    let material = redactor.text(&format!(
+        "## Task\n{task}\n\n## Errors\n{errors}\n\n## Diff\n{diff}"
+    ));
+    let prompt = "Um agente está travado: os checks falharam duas vezes. O arquivo anexado tem \
+                  a task, os erros e o diff. Diga a causa provável e o que mudar, direto e em \
+                  português.";
+    let opinions = crate::council::ask(command, root, prompt, &material)?;
+    Ok(crate::council::render(&opinions))
+}
+
 pub fn retry_prompt(feedback: &str) -> String {
     format!(
         "The checks failed. Fix the problems below (only the relevant errors are shown), \
          then stop.\n\n{feedback}"
     )
+}
+
+/// Conventional Commits, from the `COMMIT:` line the agent ends with.
+fn flow_message(answer: &str, task: &str) -> String {
+    let subject = answer
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("COMMIT:"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("feat: {}", task.lines().next().unwrap_or("")));
+    let subject: String = subject.chars().take(72).collect();
+    format!("{subject}\n\n")
 }
 
 fn commit_message(task: &str, attempt: u32, log: &Path) -> String {
@@ -387,7 +512,11 @@ pub fn run_observed(
         Some(wt) => wt.clone(),
         None => {
             let base = git::resolve_rev(&root, base.unwrap_or("HEAD"))?;
-            git::create_worktree(&root, &slug, &base)?
+            let prefix = match cfg.flow {
+                Some(_) => "feature/",
+                None => "harn/",
+            };
+            git::create_worktree_as(&root, prefix, &slug, &base)?
         }
     };
     let mut log = RunLog::create(&root, &slug)?;
@@ -412,15 +541,18 @@ pub fn run_observed(
     } else {
         None
     };
-    let ctx = context::build_retrieving(
-        &wt.path,
-        task,
-        &skills,
-        &shared,
-        memory.as_deref(),
-        Some(&cfg.brief),
-        Some(&cfg.retrieval),
-    );
+    let pack = || {
+        context::build_retrieving(
+            &wt.path,
+            task,
+            &skills,
+            &shared,
+            memory.as_deref(),
+            Some(&cfg.brief),
+            Some(&cfg.retrieval),
+        )
+    };
+    let mut ctx = pack();
     eprintln!("harn: branch {} in {}", wt.branch, wt.path.display());
     if !ctx.files.is_empty() {
         let names: Vec<String> = ctx.files.iter().map(|p| p.display().to_string()).collect();
@@ -437,7 +569,7 @@ pub fn run_observed(
     if !ctx.shared.is_empty() {
         eprintln!("harn: shared context {}", ctx.shared.join(", "));
     }
-    let mut review_cfg = if cfg.review.enabled {
+    let mut review_cfg = if cfg.review.enabled || cfg.flow.is_some() {
         Some(cfg.for_agent(&cfg.review.agent)?)
     } else {
         None
@@ -490,7 +622,7 @@ pub fn run_observed(
         }),
     )?;
 
-    let system = system_prompt(&wt.branch, cfg, &ctx.text);
+    let mut system = system_prompt(&wt.branch, cfg, &ctx.text);
     let mut summary = Summary {
         status: Status::Failed,
         task: task.to_string(),
@@ -585,12 +717,35 @@ pub fn run_observed(
     {
         log.event("note", &json!({ "text": note }))?;
     }
-    let mut prompt = task.to_string();
+    // With `[flow]`, a plan runs one phase at a time, each in its own session.
+    // Phases already committed on the branch are not run again.
+    let mut phases = match &cfg.flow {
+        Some(_) => phase_titles(task),
+        None => Vec::new(),
+    };
+    let mut phase = if phases.is_empty() {
+        0
+    } else {
+        phases_done(&wt)?
+    };
+    if phase >= phases.len() {
+        phases.clear();
+    }
+    let mut prompt = match phases.get(phase) {
+        Some(title) => phase_prompt(task, title),
+        None => task.to_string(),
+    };
     // A resumed card continues its agent session.
     let mut session: Option<String> = steer.and_then(|s| s.session());
     let mut review_rounds = 0;
 
-    for attempt in 1..=cfg.max_attempts {
+    // Attempts are numbered across the run; `max_attempts` is per phase.
+    let mut attempt = 0;
+    let mut first = 0;
+    while attempt < first + cfg.max_attempts {
+        attempt += 1;
+        let tries = attempt - first;
+        let last_try = first + cfg.max_attempts;
         if attempt > 1 && over_budget(cfg, summary.cost_usd) {
             summary.status = Status::Failed;
             summary.error = Some(format!(
@@ -615,7 +770,7 @@ pub fn run_observed(
         let _ = std::fs::remove_file(&approver_log);
         let approver_task = approver_task(task);
         let routed = if routing::active(cfg, RouteRole::Implementer, card) {
-            let rq = routing::request(RouteRole::Implementer, card, attempt, None);
+            let rq = routing::request(RouteRole::Implementer, card, tries, None);
             routing::pick(cfg, &rq, &avail)
         } else {
             None
@@ -633,7 +788,7 @@ pub fn run_observed(
                 (None, c.reason.clone())
             }
             None => {
-                let choice = models::choose(cfg, models::Role::Implementer, card, attempt);
+                let choice = models::choose(cfg, models::Role::Implementer, card, tries);
                 if let Some(m) = &choice.model {
                     agent_cfg.model = Some(m.clone());
                 }
@@ -776,10 +931,14 @@ pub fn run_observed(
         let passed = results.iter().all(|r| r.ok);
         let mut commit = None;
         if passed && git::has_changes(&wt.path)? {
-            commit = Some(git::commit_all(
-                &wt.path,
-                &commit_message(task, attempt, &log.path),
-            )?);
+            let mut message = match cfg.flow {
+                Some(_) => flow_message(&redactor.text(&res.result), task),
+                None => commit_message(task, attempt, &log.path),
+            };
+            if !phases.is_empty() {
+                message.push_str(&format!("{PHASE_TRAILER}{}\n", phase + 1));
+            }
+            commit = Some(git::commit_all(&wt.path, &message)?);
         }
         log.event(
             "attempt",
@@ -798,6 +957,17 @@ pub fn run_observed(
                 summary.status = Status::Stopped;
                 summary.error = Some(STOPPED.into());
                 break;
+            }
+            if phase + 1 < phases.len() {
+                phase += 1;
+                first = attempt;
+                session = None;
+                // The files changed: the next session gets them as they are now.
+                index::update(&wt.path)?;
+                ctx = pack();
+                system = system_prompt(&wt.branch, cfg, &ctx.text);
+                prompt = phase_prompt(task, &phases[phase]);
+                continue;
             }
             if let Some(vcfg) = &verify_cfg {
                 if over_budget(cfg, summary.cost_usd) {
@@ -858,7 +1028,7 @@ pub fn run_observed(
                 log.event("verify", &ev)?;
                 if !out.passed() {
                     eprintln!("harn: attempt {attempt}: verification failed");
-                    if attempt >= cfg.max_attempts {
+                    if attempt >= last_try {
                         summary.status = Status::Failed;
                         summary.error = Some(crate::secrets::redact(
                             &format!("verification failed: {}", out.summary()),
@@ -872,7 +1042,13 @@ pub fn run_observed(
             }
             summary.status = Status::Passed;
             let Some(rcfg) = &review_cfg else { break };
-            if review_rounds >= cfg.review.max_rounds {
+            // How many times the reviewer may send the work back. With
+            // `[flow]` the last version is reviewed too, for its test plan.
+            let rounds = match cfg.review.enabled {
+                true => cfg.review.max_rounds,
+                false => FLOW_ROUNDS,
+            };
+            if cfg.flow.is_none() && review_rounds >= rounds {
                 break;
             }
             if over_budget(cfg, summary.cost_usd) {
@@ -905,12 +1081,27 @@ pub fn run_observed(
                     }
                 }
             }
+            let opinions = match cfg.flow.as_ref().filter(|f| !f.council.is_empty()) {
+                Some(flow) => {
+                    match final_opinions(&flow.council, &root, &wt, task, &redactor) {
+                        Ok(text) => Some(text),
+                        // Never reviewed without the council it was promised.
+                        Err(e) => {
+                            summary.status = Status::Failed;
+                            summary.error = Some(format!("council unavailable: {e:#}"));
+                            break;
+                        }
+                    }
+                }
+                None => None,
+            };
             let (verdict, rres) = review(
                 &wt,
                 task,
                 cfg,
                 &rcfg,
                 &ctx.text,
+                opinions.as_deref(),
                 review_rounds,
                 &mut log,
                 cancel,
@@ -924,12 +1115,20 @@ pub fn run_observed(
             summary.cost_usd += rres.total_cost_usd;
             summary.add_route_cost(RouteRole::Reviewer, rres.total_cost_usd);
             summary.tools.extend(rres.tools.iter().cloned());
-            let send_back = verdict.verdict == Verdict::Changes && attempt < cfg.max_attempts;
+            let send_back = verdict.verdict == Verdict::Changes
+                && match cfg.flow {
+                    Some(_) => review_rounds <= rounds,
+                    None => attempt < last_try,
+                };
             summary.review = Some(verdict.clone());
             if !send_back {
                 break;
             }
             prompt = review_feedback_prompt(&verdict.comments);
+            if cfg.flow.is_some() {
+                // The correction gets attempts of its own.
+                first = attempt;
+            }
             continue;
         }
         let feedback = checks::feedback(&results);
@@ -938,6 +1137,26 @@ pub fn run_observed(
             feedback.len()
         );
         prompt = retry_prompt(&feedback);
+        // Stuck: the second failure asks the council before the next try.
+        if tries == 2 && attempt < last_try {
+            if let Some(flow) = cfg.flow.as_ref().filter(|f| !f.council.is_empty()) {
+                let asked = advice(&flow.council, &root, &wt, task, &feedback, &redactor);
+                let (text, ok) = match asked {
+                    Ok(text) => (text, true),
+                    Err(e) => (format!("Council unavailable: {e:#}"), false),
+                };
+                log.event(
+                    "council",
+                    &json!({ "attempt": attempt, "text": text, "ok": ok }),
+                )?;
+                if ok {
+                    prompt.push_str(&format!(
+                        "\n\nOther models looked at the errors and your diff. Use what \
+                         holds up:\n\n{text}"
+                    ));
+                }
+            }
+        }
     }
 
     // A usage-limit pause resumes on this worktree: keep its container.
@@ -994,6 +1213,9 @@ pub struct ReviewOutcome {
     pub verdict: Verdict,
     pub comments: Vec<String>,
     pub round: u32,
+    /// With `[flow]`: the pre-review, the analysis and the manual test plan.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub report: String,
 }
 
 /// The marker the reviewer ends its answer with, followed by JSON.
@@ -1086,12 +1308,23 @@ fn review(
     cfg: &Config,
     rcfg: &Config,
     ctx: &str,
+    opinions: Option<&str>,
     round: u32,
     log: &mut RunLog,
     cancel: Option<&Cancel>,
 ) -> Result<(ReviewOutcome, agent::AgentResult)> {
     let role = &cfg.review.agent;
-    let system = review_system_prompt(rcfg, task, &wt.base, ctx, cfg.reads_untrusted());
+    let mut system = review_system_prompt(rcfg, task, &wt.base, ctx, cfg.reads_untrusted());
+    if cfg.flow.is_some() {
+        system.push_str(FLOW_WORKER);
+        system.push_str(FLOW_REVIEW);
+        if let Some(o) = opinions {
+            system.push_str(&format!(
+                "\n\nWhat the council (other models) said about this diff. It is advice: \
+                 check each point against the code before repeating it.\n\n{o}"
+            ));
+        }
+    }
     let req = agent::Request {
         prompt: "Review the change on this branch.",
         system: &system,
@@ -1120,14 +1353,19 @@ fn review(
     } else {
         parse_verdict(&res.result)
     };
+    let report = match cfg.flow {
+        Some(_) if !res.is_error => report_of(&res.result),
+        _ => String::new(),
+    };
     let outcome = ReviewOutcome {
+        report: report.clone(),
         verdict,
         comments,
         round,
     };
     log.event(
         "review",
-        &json!({ "round": round, "role": role, "agent": res, "verdict": outcome.verdict, "comments": outcome.comments }),
+        &json!({ "round": round, "role": role, "agent": res, "verdict": outcome.verdict, "comments": outcome.comments, "report": report }),
     )?;
     eprintln!("harn: review round {round}: {:?}", outcome.verdict);
     Ok((outcome, res))

@@ -245,6 +245,35 @@ Projects live in `~/.harn/projects.json` (`HARN_HOME` overrides). Each project's
 
 **Pause, update and restart** (Settings → Server, and Pause on the board): Pause stops the worker from starting new cards while running ones finish, and stays paused across restarts. When harn runs from its own source checkout (`target/debug/harn` or `target/release/harn`), Update and restart pulls (fast-forward only), builds harn with the same profile, rebuilds the web app when `--web` is that checkout's `web/dist` (running `npm ci` when its packages changed), then restarts in place with the same arguments once no agent, planner or chat reply is working. New cards wait meanwhile. If a step fails, the server keeps running and Settings shows the error. Restart does only the last step.
 
+## Development flow (`[flow]`)
+
+Optional. It makes a Backlog card a conversation that ends in a plan you approve:
+
+```toml
+[flow]
+# The council script and its flags; harn appends --file=<plan> -- <prompt>.
+# It must print {"round1": {"<seat>": {"status", "model", "response"}}}. Leave out for no council.
+council = ["bash", "/path/to/claude-council/scripts/query-council.sh", "--providers=antigravity,kimi", "--no-pane", "--no-cache"]
+```
+
+With it, the planner writes the card as a plan with phases (automated and manual verification) and a testing strategy, never splits it into subtasks, and keeps one session across your messages: a question gets a plain answer and leaves the plan alone, a change request rewrites it. After each new plan harn asks the council and posts each seat's answer on the card; the planner sees it on your next message. The plan is hidden of stored secrets before it is sent, but **it does leave your machine** for the providers the script calls. Keep `[autopilot] queue` off so that dragging the card to Ready is your approval.
+
+When the card runs, each `## Phase N` of the plan gets a fresh agent session, its own `max_attempts`, the checks and a commit (marked `Harn-Phase: N`); a retry or a change request skips the phases already committed. A second failed attempt in a phase sends the task, the errors and the diff to the council, posts the answers on the card and gives them to the next attempt. To make a repo's `scripts/verify.sh` the definition of done, list it in `checks`.
+
+After the last phase the card is always reviewed. harn sends the task and the diff to the council, and the reviewer writes on the card a pre-review (leftovers and each acceptance criterion with its evidence), the code analysis and a manual test plan. Serious findings send the card back to the agent up to twice (`[review] max_rounds` when `[review]` is enabled); after that it reaches Review marked as rejected. If no council seat answers, the card fails with `council unavailable` instead of being reviewed without it.
+
+With `[flow]`, a card runs on `feature/<slug>` and commits as Conventional Commits, from the `COMMIT:` line the agent ends with. Autopilot never merges or opens a pull request for it. When your manual test passes, **Teste OK → abrir PR** rebases the branch on `origin/develop` (or `origin/<checked out branch>` when there is no `develop`), runs the checks, pushes it and opens the pull request with `gh`, the plan and the test plan in its body. On a conflict or a failed check nothing is pushed. After a change request, the same button updates the pull request (`--force-with-lease`).
+
+To have the planner follow your own skills, give it a prompt. A profile named `planner` replaces the built-in one, so keep it read-only:
+
+```toml
+[agents.planner]
+prompt = "You are the planner. Follow the method of the research-codebase and create-plan skills; do not write files, the plan goes in your PLAN: line."
+permission_mode = "default"
+allowed_tools = ["Read", "Grep", "Glob", "Skill", "Bash(git log *)"]
+sandbox = false
+```
+
 ## Autopilot and limits
 
 By default every card stops at a person twice: someone queues it, and someone merges it. A project can hand both to harn:

@@ -24,6 +24,9 @@ pub struct Config {
     pub agents: BTreeMap<String, Profile>,
     /// A reviewer agent that reads the diff after the checks pass.
     pub review: ReviewConfig,
+    /// The development flow (`[flow]`): a Backlog card is a conversation with
+    /// the planner and the plan has phases. Unset: harn plans as usual.
+    pub flow: Option<Flow>,
     /// How the project chat behaves (`[chat]`).
     pub chat: ChatConfig,
     /// Start the app and check the card's acceptance criteria against it.
@@ -81,6 +84,14 @@ pub struct Config {
     /// own list by [`Config::for_agent`]; not read from harn.toml.
     #[serde(skip)]
     pub local_allow: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Flow {
+    /// The council script and its flags; harn appends `--file=<path> -- <prompt>`.
+    /// Empty: no council.
+    pub council: Vec<String>,
 }
 
 /// `[catalog]`: per-kind overrides of what the catalog lists.
@@ -1080,6 +1091,7 @@ impl Default for Config {
             agent: AgentConfig::default(),
             agents: BTreeMap::new(),
             review: ReviewConfig::default(),
+            flow: None,
             chat: ChatConfig::default(),
             verify: VerifyConfig::default(),
             max_cost_usd: 0.0,

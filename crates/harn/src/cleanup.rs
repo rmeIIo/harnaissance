@@ -172,7 +172,8 @@ pub fn orphans(
             if name == "land-merge" || !e.path().is_dir() {
                 continue;
             }
-            if !live_branches.contains(&format!("harn/{name}")) {
+            let live = |b: &String| b.rsplit_once('/').is_some_and(|(_, s)| s == name);
+            if !live_branches.iter().any(live) {
                 found.folders.push(e.path());
             }
         }
@@ -271,6 +272,18 @@ mod tests {
             "modified"
         );
         assert!(wt.path.join("notes.txt").exists());
+    }
+
+    #[test]
+    fn a_live_worktree_under_another_branch_prefix_is_not_an_orphan() {
+        let repo = temp_repo();
+        let r = repo.path();
+        let base = git::head(r).unwrap();
+        let wt = git::create_worktree_as(r, "feature/", "a", &base).unwrap();
+        assert_eq!(wt.branch, "feature/a");
+        let live = HashSet::from([wt.branch.clone()]);
+        let found = orphans(r, &live, &HashSet::new()).unwrap();
+        assert!(found.folders.is_empty(), "{:?}", found.folders);
     }
 
     #[test]

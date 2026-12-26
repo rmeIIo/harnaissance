@@ -20,6 +20,7 @@ use crate::assistant::{self, Action, Sessions};
 use crate::board::{self, Board, ChatEntry, Column, Kind, RouteRecord, Source, Task};
 use crate::config::{self, AskMode, Config, RouteRole};
 use crate::container;
+use crate::council;
 use crate::deploy;
 use crate::errlog;
 use crate::gh;
@@ -1795,10 +1796,14 @@ impl App {
             Some(a) => cfg.for_agent(a),
             None => Ok(cfg),
         });
-        let autopilot = cfg
+        let mut autopilot = cfg
             .as_ref()
             .map(|c| c.autopilot.clone())
             .unwrap_or_default();
+        // With `[flow]` a person tests the change before it lands anywhere.
+        if cfg.as_ref().is_ok_and(|c| c.flow.is_some()) {
+            autopilot.land = config::Land::Review;
+        }
         let no_checks = cfg.as_ref().is_ok_and(|c| c.checks.is_empty());
         let reads_web = cfg.as_ref().is_ok_and(|c| c.reads_untrusted());
         let approvals = cfg
@@ -2465,6 +2470,31 @@ impl App {
         self.live.lock().unwrap().get(key).cloned()
     }
 
+    /// The council's opinion on a new plan, as the chat entry to post. It is
+    /// advice: a council that fails leaves the plan standing.
+    fn council_on_plan(
+        &self,
+        p: &Project,
+        task: &Task,
+        cfg: &Config,
+        plan: &planner::PlannedTask,
+    ) -> Option<ChatEntry> {
+        let command = &cfg.flow.as_ref()?.council;
+        if command.is_empty() {
+            return None;
+        }
+        self.note_line(&task.id, "asking the council about the plan");
+        let material = run::redactor_for(Some(&self.reg), &p.path, cfg)
+            .text(&format!("# {}\n\n{}", plan.title, plan.body));
+        let prompt = "Você é um Senior Tech Lead. O arquivo anexado é o plano de uma task, \
+                      ainda não implementado. Aponte requisitos não cobertos, riscos, casos de \
+                      quebra e o que você mudaria. Seja direto e responda em português.";
+        Some(match council::ask(command, &p.path, prompt, &material) {
+            Ok(o) => ChatEntry::new("council", "message", council::render(&o)),
+            Err(e) => ChatEntry::new("council", "error", format!("Council unavailable: {e:#}")),
+        })
+    }
+
     fn plan_task(&self, p: &Project, task: &Task) {
         let board = Board::open(&p.path);
         // Everything the person said after creating the card steers the plan.
@@ -2477,7 +2507,7 @@ impl App {
             .skip(1)
             .map(|e| format!("- {}", e.text))
             .collect();
-        let request = if said.is_empty() {
+        let mut request = if said.is_empty() {
             task.prompt()
         } else {
             format!(
@@ -2486,6 +2516,18 @@ impl App {
                 said.join("\n")
             )
         };
+        // So "apply what the council said" means something to the planner.
+        if let Some(c) = board
+            .chat(&task.id)
+            .unwrap_or_default()
+            .into_iter()
+            .rfind(|e| e.author == "council" && e.kind == "message")
+        {
+            request.push_str(&format!(
+                "\n\nThe council said about the last plan:\n{}",
+                c.text
+            ));
+        }
         let all_cards = board.list().unwrap_or_default();
         let other_cards: Vec<planner::OtherCard> = all_cards
             .iter()
@@ -2535,6 +2577,7 @@ impl App {
                     }
                 }
             }
+            let resume = task.plan_session.as_deref().filter(|_| cfg.flow.is_some());
             planner::plan(
                 &p.path,
                 &request,
@@ -2542,13 +2585,37 @@ impl App {
                 &profiles,
                 &other_cards,
                 &sibling_names,
+                resume,
                 &mut |line| self.note_line(&task.id, line),
             )
             .map(|o| (o, cfg, routed))
         });
+        // Ask the council before the lock: it takes a while, and the card
+        // stays "planning" meanwhile.
+        let council = match &outcome {
+            Ok((planner::PlanResult::Plan(o), cfg, _)) => {
+                self.council_on_plan(p, task, cfg, &o.plan.task)
+            }
+            _ => None,
+        };
         self.live.lock().unwrap().remove(&task.id);
         let outcome = match outcome {
             Ok((planner::PlanResult::Plan(o), cfg, routed)) => Ok((o, cfg, routed)),
+            Ok((planner::PlanResult::Talk { text, agent, log }, _, _)) => {
+                let _ = self.reg.spend(&p.id, "plan", agent.total_cost_usd);
+                let name = log.file_name().map(|n| n.to_string_lossy().into_owned());
+                let (tokens, cost) = (agent.usage.total(), agent.total_cost_usd);
+                let _ = board.post(&task.id, &ChatEntry::new("planner", "message", text));
+                let _ = self.update(p, &task.id, |t| {
+                    t.planning = false;
+                    t.error = None;
+                    t.tokens += tokens;
+                    t.cost_usd += cost;
+                    t.runs.extend(name);
+                    t.plan_session = agent.session_id.clone();
+                });
+                return;
+            }
             Ok((
                 planner::PlanResult::Ask {
                     questions,
@@ -2570,6 +2637,7 @@ impl App {
                     t.runs.extend(name);
                     t.questions = Some(qs);
                     t.questions_at = Some(crate::runlog::now_ms() as u64);
+                    t.plan_session = agent.session_id.clone();
                 });
                 self.announce_questions(p, &board, &task.id, &task.title, &questions);
                 return;
@@ -2592,6 +2660,7 @@ impl App {
                 t.body = o.plan.task.body.trim().into();
                 t.agent = valid(&o.plan.task.agent).or(t.agent.take());
                 t.touches = o.plan.task.touches.clone();
+                t.plan_session = o.agent.session_id.clone();
                 t.tokens += o.agent.usage.total();
                 t.cost_usd += o.agent.total_cost_usd;
                 t.runs
@@ -2687,6 +2756,9 @@ impl App {
                     &ChatEntry::new("planner", "spec", t.prompt())
                         .with_meta(json!({ "run": log, "agent": t.agent, "subtasks": subs })),
                 );
+                if let Some(entry) = council {
+                    let _ = board.post(&t.id, &entry);
+                }
                 if queue {
                     let _ = board.post(
                         &t.id,
@@ -2715,6 +2787,8 @@ impl App {
                 );
             }
             Err(e) => {
+                // A session that cannot be resumed must not fail every retry.
+                t.plan_session = None;
                 t.error = Some(format!("planner: {e:#}"));
                 let _ = board.post(&t.id, &ChatEntry::new("planner", "error", format!("{e:#}")));
             }
@@ -3716,6 +3790,7 @@ impl App {
                 Ok(json!({ "stat": stat, "patch": patch }))
             }
             (Post, ["api", "tasks", id, "merge"]) => self.merge_task(id),
+            (Post, ["api", "tasks", id, "pr"]) => self.open_pr(id),
             (Post, ["api", "tasks", id, "changes"]) => self.request_changes(id, body),
             (Get, ["api", "agent-catalog"]) => {
                 Ok(json!({ "agents": *self.catalog.lock().unwrap() }))
@@ -3742,7 +3817,7 @@ impl App {
                     })
                     .collect();
                 Ok(
-                    json!({ "agents": list, "review": { "enabled": cfg.review.enabled, "agent": cfg.review.agent, "maxRounds": cfg.review.max_rounds }, "autopilot": { "queue": cfg.autopilot.queue, "plan": cfg.autopilot.plan, "land": cfg.autopilot.land }, "maxCostUsd": cfg.max_cost_usd }),
+                    json!({ "agents": list, "review": { "enabled": cfg.review.enabled, "agent": cfg.review.agent, "maxRounds": cfg.review.max_rounds }, "autopilot": { "queue": cfg.autopilot.queue, "plan": cfg.autopilot.plan, "land": cfg.autopilot.land }, "maxCostUsd": cfg.max_cost_usd, "flow": cfg.flow.is_some() }),
                 )
             }
             (Post, ["api", "tasks", id, "discard"]) => self.discard_task(id),
@@ -5385,34 +5460,78 @@ impl App {
     /// merging locally.
     fn open_pr(&self, id: &str) -> Reply {
         // Push and `gh` are network calls: run them without the lock.
-        let (p, branch, title, body) = {
+        let (p, board, t, cfg) = {
             let _g = self.lock.lock().unwrap();
-            let (p, _board, t) = self.task(id)?;
+            let (p, board, t) = self.task(id)?;
             if t.column != Column::Review {
                 return Err(conflict("only tasks in review can get a pull request"));
             }
-            if t.pr_url.is_some() {
+            let cfg = Config::load(&p.path).map_err(|e| conflict(format!("{e:#}")))?;
+            // With `[flow]` the same pull request takes later commits.
+            if t.pr_url.is_some() && cfg.flow.is_none() {
                 return Err(conflict("this task already has a pull request"));
             }
-            let branch = t.branch.clone().ok_or_else(|| conflict("no branch"))?;
-            (p, branch, t.title.clone(), t.body.clone())
+            (p, board, t, cfg)
         };
-        git::push(&p.path, &branch).map_err(|e| conflict(format!("{e:#}")))?;
-        let url = gh::create_pr(&p.path, &branch, &title, &body)
-            .map_err(|e| conflict(format!("{e:#}")))?;
+        let branch = t.branch.clone().ok_or_else(|| conflict("no branch"))?;
+        let rebased = match cfg.flow {
+            Some(_) => {
+                let root = repo_of(&p);
+                let wt = t.worktree.clone().ok_or_else(|| conflict("no worktree"))?;
+                if !wt.exists() {
+                    git::restore_worktree(&root, &wt, &branch)
+                        .map_err(|e| conflict(format!("{e:#}")))?;
+                }
+                let done = land::push_rebased(&root, &wt, &branch, &cfg.checks)
+                    .map_err(|e| conflict(format!("{e:#}")))?;
+                Some(done)
+            }
+            None => {
+                git::push(&p.path, &branch).map_err(|e| conflict(format!("{e:#}")))?;
+                None
+            }
+        };
+        let url = match &t.pr_url {
+            Some(url) => url.clone(),
+            None => {
+                let body = match cfg.flow {
+                    Some(_) => flow_pr_body(&board, &t),
+                    None => t.body.clone(),
+                };
+                let origin = match rebased {
+                    Some(_) => Some(
+                        git::git(&p.path, &["remote", "get-url", "origin"])
+                            .map_err(|e| conflict(format!("{e:#}")))?,
+                    ),
+                    None => None,
+                };
+                let target = origin
+                    .as_deref()
+                    .zip(rebased.as_ref().map(|(base, _)| base.as_str()));
+                gh::create_pr(&p.path, &branch, target, &t.title, &body)
+                    .map_err(|e| conflict(format!("{e:#}")))?
+            }
+        };
         let _g = self.lock.lock().unwrap();
         let (_p, board, mut t) = self.task(id)?;
-        if t.column != Column::Review || t.pr_url.is_some() {
+        if t.column != Column::Review {
             return Err(conflict(
                 "the task changed while its pull request was opened",
             ));
         }
+        let note = match t.pr_url {
+            Some(_) => "Updated the pull request",
+            None => "Opened a pull request",
+        };
         t.hold = None;
         t.pr_url = Some(url.clone());
+        if let Some((_, base)) = rebased {
+            t.base = Some(base);
+        }
         board.save(&mut t)?;
         board.post(
             id,
-            &ChatEntry::new("harn", "status", format!("Opened a pull request: {url}")),
+            &ChatEntry::new("harn", "status", format!("{note}: {url}")),
         )?;
         drop(_g);
         let text = format!("harn opened a pull request for this.\nPull request: {url}");
@@ -6233,6 +6352,14 @@ fn post_run(board: &Board, id: &str, author: &str, log_path: &Path, log: Option<
                     last_summary = Some((text.trim().to_string(), e["n"].as_u64().unwrap_or(0)));
                 }
             }
+            Some("council") => {
+                let kind = if e["ok"] == true { "message" } else { "error" };
+                let text = e["text"].as_str().unwrap_or_default();
+                let _ = board.post(
+                    id,
+                    &ChatEntry::new("council", kind, text).with_meta(json!({ "run": log })),
+                );
+            }
             Some("review") => {
                 if let Some((text, n)) = last_summary.take() {
                     let _ = board.post(
@@ -6250,7 +6377,9 @@ fn post_run(board: &Board, id: &str, author: &str, log_path: &Path, log: Option<
                             .collect()
                     })
                     .unwrap_or_default();
+                let report = e["report"].as_str().unwrap_or_default();
                 let text = match verdict {
+                    _ if !report.is_empty() => report.to_string(),
                     "approve" => "Approved.".to_string(),
                     "changes" => comments
                         .iter()
@@ -6262,7 +6391,7 @@ fn post_run(board: &Board, id: &str, author: &str, log_path: &Path, log: Option<
                 let _ = board.post(
                     id,
                     &ChatEntry::new(e["role"].as_str().unwrap_or("reviewer"), "review", text)
-                        .with_meta(json!({ "run": log, "verdict": verdict, "comments": comments, "round": e["round"] })),
+                        .with_meta(json!({ "run": log, "verdict": verdict, "comments": comments, "round": e["round"], "report": !report.is_empty() })),
                 );
             }
             _ => {}
@@ -7182,6 +7311,21 @@ fn low_disk_hold(free: u64, min_gb: f64) -> Option<Hold> {
         reason: format!("{:.1} GB free, minimum {min_gb} GB", free as f64 / GIB),
         until: None,
     })
+}
+
+/// The plan without its phases, then the last review's report.
+fn flow_pr_body(board: &Board, t: &Task) -> String {
+    let phase = |l: &str| l.starts_with("## Phase ") || l.starts_with("## Fase ");
+    let plan: Vec<&str> = t.body.lines().take_while(|l| !phase(l)).collect();
+    let report = board
+        .chat(&t.id)
+        .unwrap_or_default()
+        .into_iter()
+        .rev()
+        .find(|e| e.meta["report"] == true)
+        .map(|e| e.text)
+        .unwrap_or_default();
+    format!("{}\n\n{report}", plan.join("\n").trim())
 }
 
 fn repo_of(p: &Project) -> PathBuf {

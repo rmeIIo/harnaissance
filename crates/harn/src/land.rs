@@ -13,6 +13,61 @@ use anyhow::{anyhow, bail, Context, Result};
 use crate::checks;
 use crate::git::{exclude_harn_dir, git, HARN_DIR};
 
+/// Rebases a card's branch on the remote's `develop`, or on the branch checked
+/// out at `root` when there is none, runs the checks and pushes it. Returns the
+/// target branch and the commit the card now sits on. On any failure the
+/// branch is left as it was.
+pub fn push_rebased(
+    root: &Path,
+    wt: &Path,
+    branch: &str,
+    checks_: &[String],
+) -> Result<(String, String)> {
+    // A second click must not abort the first one's rebase.
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let develop = ["ls-remote", "--exit-code", "--heads", "origin", "develop"];
+    let target = match git(root, &develop) {
+        Ok(_) => "develop".to_string(),
+        Err(_) => git(root, &["rev-parse", "--abbrev-ref", "HEAD"])?,
+    };
+    git(root, &["fetch", "-q", "origin", &target])?;
+    let upstream = format!("origin/{target}");
+    if crate::git::has_changes(wt)? {
+        bail!("{} has uncommitted changes", wt.display());
+    }
+    let before = git(wt, &["rev-parse", "HEAD"])?;
+    if let Err(e) = git(wt, &["rebase", "-q", &upstream]) {
+        let files = git(wt, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
+        let _ = git(wt, &["rebase", "--abort"]);
+        if files.is_empty() {
+            return Err(e.context(format!("could not rebase {branch} on {upstream}")));
+        }
+        return Err(LandError::Conflict {
+            base: target,
+            files: files.lines().map(String::from).collect(),
+        }
+        .into());
+    }
+    let pushed = (|| {
+        let results = checks::run_all(wt, checks_, None)?;
+        if !results.iter().all(|r| r.ok) {
+            bail!(
+                "rebased on {upstream}, the checks fail:\n{}",
+                checks::feedback(&results)
+            );
+        }
+        let lease = "--force-with-lease";
+        git(wt, &["push", "-q", lease, "-u", "origin", branch])
+    })();
+    if let Err(e) = pushed {
+        git(wt, &["reset", "-q", "--hard", &before])?;
+        return Err(e);
+    }
+    let base = git(root, &["rev-parse", &upstream])?;
+    Ok((target, base))
+}
+
 /// A merge failure a caller can tell apart from the rest: a real conflict,
 /// recoverable only by rebasing the branch, as opposed to a transient
 /// failure (a lost race, a flaky check) worth retrying as is.

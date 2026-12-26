@@ -165,6 +165,10 @@ pub struct Task {
     /// The agent's session id, so a later run resumes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// The planner's session id, so the next message continues the same
+    /// conversation (only with `[flow]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_session: Option<String>,
     /// A person paused the card: it stays in Ready, skipped by the worker,
     /// until they resume it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -281,6 +285,7 @@ impl Task {
             model: None,
             model_reason: None,
             session: None,
+            plan_session: None,
             paused: false,
             by_hand: false,
             routes: Vec::new(),
@@ -434,6 +439,23 @@ A checklist (`- [ ] ...`) of observable, testable outcomes: behaviour, API or UI
 ## Out of scope\n\
 What not to touch or build in this card.\n\
 Be concrete: name the files and functions you saw in the code, not a roadmap heading. Read the code before you write the card.";
+
+/// The plan a card carries with `[flow]`: the same sections as [`SPEC_FORMAT`],
+/// plus the phases the implementer works through.
+pub const PLAN_FORMAT: &str = "Write the body in markdown, with these sections:\n\
+## Goal\n\
+One or two sentences: the outcome, and why it matters.\n\
+## Context\n\
+The current state: repo-relative file paths, the functions or types involved, patterns to follow and the decisions taken.\n\
+## Acceptance criteria\n\
+A checklist (`- [ ] ...`) of observable, testable outcomes.\n\
+## Out of scope\n\
+What not to touch or build in this card.\n\
+## Phase 1: <name>\n\
+The changes, file by file, then `Automated verification:` (commands) and `Manual verification:` (steps a person runs). Add `## Phase 2: <name>` and so on; each phase leaves the project working.\n\
+## Testing strategy\n\
+Unit and end-to-end tests, and the edge cases to try by hand.\n\
+Be concrete: name the files and functions you saw in the code. Read the code before you write the plan.";
 
 /// Short, sortable, unique within this process: base-36 millis + a counter.
 pub fn new_id() -> String {
