@@ -4,6 +4,87 @@
 
 This repo starts from a hand-written seed. From here on, the seed builds the rest of Harnaissance.
 
+## Uso no dia a dia (com o fluxo de desenvolvimento)
+
+Este fork acrescenta o `[flow]`: o card vira conversa e plano, roda fase a fase com o conselho, e só pede a sua revisão no fim, com o plano de teste manual. Os detalhes estão em [Development flow](#development-flow-flow).
+
+```
+Backlog   você conversa; o planner escreve o plano; o conselho opina
+Ready     arrastar para cá é a sua aprovação do plano
+Running   cada fase: sessão nova, checks, commit; travou 2x, pergunta ao conselho
+          no fim: conselho + revisor (pré-review, análise, plano de teste)
+Review    você executa o plano de teste
+          quebrou? escreva no card (volta na mesma branch)
+          passou? "Teste OK → abrir PR"
+```
+
+### Instalar (uma vez, e de novo a cada atualização)
+
+Precisa de Rust, git, Node, `claude` logado, `gh` logado e, para o conselho, o plugin claude-council com os seats funcionando (`agy` logado; `KIMI_API_KEY` no `~/.zshrc`).
+
+```sh
+git clone https://github.com/rmeIIo/harnaissance && cd harnaissance   # se ainda não tiver
+git pull
+cargo install --path crates/harn --locked --force
+(cd web && npm install && npm run build)
+```
+
+### Iniciar
+
+Num terminal comum (é dele que vêm as chaves do conselho), na pasta do harnaissance:
+
+```sh
+harn serve --web web/dist
+```
+
+Abra http://127.0.0.1:7778. `Ctrl+C` para. Se a porta estiver ocupada, um `harn serve` antigo ainda está rodando (`lsof -iTCP:7778 -sTCP:LISTEN`); encerre-o, senão o board continua na versão anterior. Para o atalho: `alias board='cd ~/Documents/GitHub/harnaissance && harn serve --web web/dist'`.
+
+`harn service install` não serve o board (roda `harn serve` sem `--web`), por isso o caminho acima.
+
+### Ligar o fluxo num projeto
+
+Adicione o projeto no board (**Add project**) e ponha no `harn.toml` dele (ou na aba Config):
+
+```toml
+checks = ["npm run lint", "npm test"]   # a definição de pronto; troque pelos do projeto
+
+[flow]
+council = ["bash", "/Users/SEU_USUARIO/.claude/plugins/cache/hex-plugins/claude-council/VERSAO/scripts/query-council.sh", "--providers=antigravity,kimi", "--no-pane", "--no-cache"]
+
+[agent]
+command = "claude"
+model = "sonnet"
+permission_mode = "auto"
+sandbox = true
+
+[agents.planner]
+prompt = "You are the planner. Follow the method of the create-plan skill; do not write files, the plan goes in your PLAN: line."
+permission_mode = "default"
+allowed_tools = ["Read", "Grep", "Glob", "Skill", "Bash(git log *)"]
+sandbox = false
+
+[autopilot]
+queue = false   # senão o plano vai para Ready sem a sua aprovação
+```
+
+`VERSAO` é a pasta que aparece em `ls ~/.claude/plugins/cache/hex-plugins/claude-council/`. Quando o plugin atualizar, ajuste o caminho (o card avisa com `council unavailable`). O projeto precisa de um remoto `origin`; com uma `develop` nele, a PR vai para ela.
+
+### Uma task, do começo ao fim
+
+1. **New task** no Backlog, com um título.
+2. Escreva no card o que quer (ou **Plan with planner**). Leia o plano e a opinião do conselho; perguntas são respondidas na conversa, pedidos de mudança reescrevem o plano.
+3. Plano bom: **Queue it** (ou arraste para Ready).
+4. Espere o card chegar em Review.
+5. Leia o relatório no card e execute o **plano de teste manual**. Para testar, use **Open in editor** ou **Open terminal here**, que abrem a worktree da branch `feature/<nome>`.
+6. Quebrou: escreva no card. Passou: **Teste OK → abrir PR**.
+7. Faça o merge da PR no GitHub. Produção continua manual.
+
+### Cuidados
+
+- O plano e o diff **saem da sua máquina** para os provedores do conselho (segredos conhecidos são ocultados antes).
+- Comece com projetos pessoais e tasks pequenas. Um card de duas fases num repo minúsculo custou US$ 0,70; num projeto real custa mais. `max_cost_usd` no `harn.toml` põe um teto.
+- Repos da PGE (GitLab) ainda não são suportados pelo botão de PR.
+
 ## Status: the seed (`harn run`)
 
 ```sh
@@ -262,7 +343,7 @@ When the card runs, each `## Phase N` of the plan gets a fresh agent session, it
 
 After the last phase the card is always reviewed. harn sends the task and the diff to the council, and the reviewer writes on the card a pre-review (leftovers and each acceptance criterion with its evidence), the code analysis and a manual test plan. Serious findings send the card back to the agent up to twice (`[review] max_rounds` when `[review]` is enabled); after that it reaches Review marked as rejected. If no council seat answers, the card fails with `council unavailable` instead of being reviewed without it.
 
-With `[flow]`, a card runs on `feature/<slug>` and commits as Conventional Commits, from the `COMMIT:` line the agent ends with. Autopilot never merges or opens a pull request for it. When your manual test passes, **Teste OK → abrir PR** rebases the branch on `origin/develop` (or `origin/<checked out branch>` when there is no `develop`), runs the checks, pushes it and opens the pull request with `gh`, the plan and the test plan in its body. On a conflict or a failed check nothing is pushed. After a change request, the same button updates the pull request (`--force-with-lease`).
+With `[flow]`, a card runs on `feature/<slug>` and commits as Conventional Commits, from the `COMMIT:` line the agent ends with. Autopilot never merges or opens a pull request for it. When your manual test passes, **Teste OK → abrir PR** rebases the branch on `origin/develop` (or `origin/<checked out branch>` when there is no `develop`), runs the checks, pushes it and opens the pull request with `gh`, the plan and the test plan in its body. On a conflict or a failed check nothing is pushed. With `[env]`, those checks run in the card's container, never on the host instead. After a change request, the same button updates the pull request (`--force-with-lease`).
 
 To have the planner follow your own skills, give it a prompt. A profile named `planner` replaces the built-in one, so keep it read-only:
 
